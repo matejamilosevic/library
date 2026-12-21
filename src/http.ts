@@ -1,4 +1,4 @@
-import { findBookByIsbn, getBook, listBooks } from './catalog.js';
+import { branchSummary, findBookByIsbn, getBook, listBooks, listBranches } from './catalog.js';
 import { listHoldsForMember, listNotificationsForMember, placeHold } from './holds.js';
 import {
   availableCopies,
@@ -15,13 +15,23 @@ import {
   createSession,
   getMember,
   getSession,
+  isStaffMember,
   recordFailedSignIn,
   registerMemberAccount,
   revokeSession,
+  toPublicAccount,
+  updateMemberPreferences,
   verifyCredentials,
 } from './members.js';
 import { cancelReservation, getReservation, listReservationsForMember, reserveBook } from './reservations.js';
-import type { Book } from './types.js';
+import {
+  cancelTransfer,
+  dispatchTransfer,
+  listTransfersForMember,
+  receiveTransfer,
+  requestTransfer,
+} from './transfers.js';
+import type { Book, MemberPreferences } from './types.js';
 
 export type HttpResult = {
   status: number;
@@ -46,16 +56,21 @@ function bearerToken(headers?: Record<string, string | string[] | undefined>): s
   return token.length > 0 ? token : undefined;
 }
 
-function bookAvailability(bookId: string) {
-  const available = availableCopies(bookId);
+// Free copies count only the branches listed on the book. Holds queue for the whole title, so eligibility does not narrow.
+function bookAvailability(book: Book) {
   return {
-    availableCopies: available,
-    holdEligible: available === 0,
+    availableCopies: book.branches.reduce((free, entry) => free + entry.freeCopies, 0),
+    holdEligible: availableCopies(book.id) === 0,
   };
 }
 
-function withAvailability(book: Book) {
-  return { ...book, ...bookAvailability(book.id) };
+function presentBook(book: Book) {
+  return {
+    ...book,
+    coverThumbnail: book.coverThumbnail ?? null,
+    branches: book.branches.map((entry) => ({ ...entry, summary: branchSummary(entry) })),
+    ...bookAvailability(book),
+  };
 }
 
 type SessionAuth = { accountId: string };
@@ -77,6 +92,16 @@ function isRefusal<T extends object>(result: T | HttpResult): result is HttpResu
 function refuseForeignMember(): HttpResult {
   process.stderr.write('WARN forbidden\n');
   return jsonError(403, 'forbidden');
+}
+
+function requireStaffMember(headers?: Record<string, string | string[] | undefined>): SessionAuth | HttpResult {
+  const session = requireSession(headers);
+  if (isRefusal(session)) return session;
+  if (!isStaffMember(session.accountId)) {
+    process.stderr.write('WARN forbidden: staff only\n');
+    return jsonError(403, 'forbidden');
+  }
+  return session;
 }
 
 function requireActingMember(
@@ -105,17 +130,31 @@ function readOwnActivity(
   return present(member.id);
 }
 
+function readPreferences(body: unknown): MemberPreferences | HttpResult {
+  if (!body || typeof body !== 'object') return jsonError(400, 'invalid_json');
+  const { homeBranch, catalogBranchFilter } = body as Record<string, unknown>;
+  if (homeBranch !== undefined && typeof homeBranch !== 'string') return jsonError(400, 'unknown_branch');
+  if (catalogBranchFilter !== undefined && catalogBranchFilter !== 'home' && catalogBranchFilter !== 'all') {
+    return jsonError(400, 'invalid_catalog_branch_filter');
+  }
+  return { homeBranch, catalogBranchFilter };
+}
+
 export function handleRequest(
   method: string,
-  pathname: string,
+  target: string,
   body?: unknown,
   headers?: Record<string, string | string[] | undefined>,
 ): HttpResult {
+  const queryStart = target.indexOf('?');
+  const pathname = queryStart === -1 ? target : target.slice(0, queryStart);
+  const query = new URLSearchParams(queryStart === -1 ? '' : target.slice(queryStart));
+
   if (method === 'GET' && pathname === '/') {
     return {
       status: 200,
       headers: { 'content-type': 'text/html; charset=utf-8' },
-      body: renderDeskHtml(),
+      body: renderDeskHtml(query.get('q') ?? ''),
     };
   }
 
@@ -173,11 +212,7 @@ export function handleRequest(
       status: 200,
       body: {
         token: session.token,
-        account: {
-          id: account.id,
-          username: account.username,
-          createdAt: account.createdAt,
-        },
+        account: toPublicAccount(account),
       },
     };
   }
@@ -189,7 +224,9 @@ export function handleRequest(
   }
 
   if (method === 'GET' && pathname === '/books') {
-    return { status: 200, body: { books: listBooks().map(withAvailability) } };
+    const branch = query.get('branch') || undefined;
+    if (branch && !listBranches().includes(branch)) return jsonError(400, 'unknown_branch');
+    return { status: 200, body: { books: listBooks(query.get('q') ?? '', branch).map(presentBook) } };
   }
 
   const bookMatch = pathname.match(/^\/books\/([^/]+)$/);
@@ -197,12 +234,11 @@ export function handleRequest(
     const raw = decodeURIComponent(bookMatch[1] ?? '');
     const book = getBook(raw) ?? findBookByIsbn(raw);
     if (!book) return jsonError(404, 'book_not_found');
-    const availability = bookAvailability(book.id);
     return {
       status: 200,
       body: {
-        book: { ...book, ...availability },
-        ...availability,
+        book: presentBook(book),
+        ...bookAvailability(book),
       },
     };
   }
@@ -219,7 +255,8 @@ export function handleRequest(
       const status =
         code === 'no_copies_available' ||
         code === 'queue_priority_conflict' ||
-        code === 'copy_held_for_other_member'
+        code === 'copy_held_for_other_member' ||
+        code === 'transfer_not_ready'
           ? 409
           : 404;
       return jsonError(status, code);
@@ -294,6 +331,55 @@ export function handleRequest(
     }
   }
 
+  if (method === 'POST' && pathname === '/transfers') {
+    const acting = requireActingMember(headers, body);
+    if (isRefusal(acting)) return acting;
+    const bookId = typeof acting.record.bookId === 'string' ? acting.record.bookId : '';
+    if (!bookId) return jsonError(400, 'missing_book_or_member');
+    try {
+      return { status: 201, body: { transfer: requestTransfer({ bookId, memberId: acting.accountId }) } };
+    } catch (error) {
+      const code = errorCode(error, 'transfer_failed');
+      return jsonError(code === 'unknown_book' || code === 'unknown_member' ? 404 : 409, code);
+    }
+  }
+
+  // Any signed-in member can dispatch or receive a transfer. Only cancelling is reserved for staff.
+  const transferSteps = { dispatch: dispatchTransfer, receive: receiveTransfer, cancel: cancelTransfer };
+  const transferStep = pathname.match(/^\/transfers\/([^/]+)\/(dispatch|receive|cancel)$/);
+  if (method === 'POST' && transferStep) {
+    const step = transferStep[2] as keyof typeof transferSteps;
+    const session = step === 'cancel' ? requireStaffMember(headers) : requireSession(headers);
+    if (isRefusal(session)) return session;
+    try {
+      return { status: 200, body: { transfer: transferSteps[step](transferStep[1] ?? '') } };
+    } catch (error) {
+      const code = errorCode(error, 'transfer_failed');
+      return jsonError(code === 'transfer_not_found' ? 404 : 409, code);
+    }
+  }
+
+  const memberPreferences = pathname.match(/^\/members\/([^/]+)\/preferences$/);
+  if (method === 'PATCH' && memberPreferences) {
+    const session = requireSession(headers);
+    if (isRefusal(session)) return session;
+    if (memberPreferences[1] !== session.accountId) return refuseForeignMember();
+    const preferences = readPreferences(body);
+    if (isRefusal(preferences)) return preferences;
+    try {
+      return { status: 200, body: { account: updateMemberPreferences(session.accountId, preferences) } };
+    } catch (error) {
+      const code = errorCode(error, 'preferences_failed');
+      if (code === 'unknown_branch') return jsonError(400, code);
+      if (code === 'member_not_found') {
+        process.stderr.write('WARN member_not_found\n');
+        return jsonError(404, code);
+      }
+      process.stderr.write('preferences update failed\n');
+      return jsonError(500, 'preferences_failed');
+    }
+  }
+
   const memberHolds = pathname.match(/^\/members\/([^/]+)\/holds$/);
   if (method === 'GET' && memberHolds) {
     return readOwnActivity(headers, memberHolds[1] ?? '', (id) => ({
@@ -325,6 +411,14 @@ export function handleRequest(
     return readOwnActivity(headers, memberReservations[1] ?? '', (id) => ({
       status: 200,
       body: { reservations: listReservationsForMember(id) },
+    }));
+  }
+
+  const memberTransfers = pathname.match(/^\/members\/([^/]+)\/transfers$/);
+  if (method === 'GET' && memberTransfers) {
+    return readOwnActivity(headers, memberTransfers[1] ?? '', (id) => ({
+      status: 200,
+      body: { transfers: listTransfersForMember(id) },
     }));
   }
 

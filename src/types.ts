@@ -4,8 +4,15 @@ export type LoanId = string;
 export type HoldId = string;
 export type NotificationId = string;
 export type ReservationId = string;
+export type TransferId = string;
 
 export type ReservationStatus = 'pending' | 'held' | 'fulfilled' | 'cancelled';
+
+export type BranchInventory = {
+  branch: string;
+  totalCopies: number;
+  freeCopies: number;
+};
 
 export type Book = {
   id: BookId;
@@ -14,6 +21,9 @@ export type Book = {
   author: string;
   copies: number;
   availableCopies?: number;
+  coverThumbnail?: string | null;
+  shelfLocation: string;
+  branches: BranchInventory[];
 };
 
 export type Member = {
@@ -27,14 +37,25 @@ export type SignupCredentials = {
   password: string;
 };
 
+export type MemberRole = 'patron' | 'staff';
+export type CatalogBranchFilter = 'home' | 'all';
+
 export type MemberAccount = {
   id: string;
   username: string;
   passwordHash: string;
   createdAt: string;
+  role?: MemberRole;
+  homeBranch?: string;
+  catalogBranchFilter?: CatalogBranchFilter;
 };
 
-export type MemberAccountPublic = Pick<MemberAccount, 'id' | 'username' | 'createdAt'>;
+export type MemberPreferences = Pick<MemberAccount, 'homeBranch' | 'catalogBranchFilter'>;
+
+export type MemberAccountPublic = Pick<
+  MemberAccount,
+  'id' | 'username' | 'createdAt' | 'role' | 'homeBranch' | 'catalogBranchFilter'
+>;
 
 export type SignInCredentials = {
   username: string;
@@ -59,6 +80,8 @@ export type Loan = {
   id: LoanId;
   bookId: BookId;
   memberId: MemberId;
+  /** Branch that owns the borrowed copy. A return puts it back on that branch's shelf. */
+  branch: string;
   checkedOutAt: string;
   dueAt: string;
   returnedAt: string | null;
@@ -75,6 +98,8 @@ export type Hold = {
   notifiedAt: string | null;
   expiresAt: string | null;
   sequenceRank: number;
+  /** Branch that owns the copy set aside for this hold, or null while it waits in line. */
+  branch: string | null;
 };
 
 export type LoanReminderThreshold = 10 | 5 | 3 | 1;
@@ -110,4 +135,30 @@ export type Reservation = {
   memberId: MemberId;
   createdAt: string;
   status: ReservationStatus;
+  /** Branch that owns the copy set aside for this reservation, or null while it is pending. */
+  branch: string | null;
+};
+
+export type TransferStatus =
+  | 'Requested'
+  | 'In transit'
+  | `Ready at ${string}`
+  | 'fulfilled'
+  | 'returned/expired'
+  | 'cancelled';
+
+export type Transfer = {
+  id: TransferId;
+  bookId: BookId;
+  memberId: MemberId;
+  sourceBranch: string;
+  destinationBranch: string;
+  status: TransferStatus;
+  createdAt: string;
+  dispatchedAt: string | null;
+  readyAt: string | null;
+  /** Last calendar day the member can pick the copy up. */
+  expiresAt: string | null;
+  cancelledAt: string | null;
+  fulfilledAt: string | null;
 };

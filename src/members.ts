@@ -1,11 +1,13 @@
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { listBranches } from './catalog.js';
 import type {
   Member,
   MemberAccount,
   MemberAccountPublic,
   MemberId,
+  MemberPreferences,
   RateLimitEntry,
   Session,
   SignupCredentials,
@@ -38,11 +40,14 @@ function usernameKey(username: string): string {
   return username.trim().toLowerCase();
 }
 
-function toPublicAccount(account: MemberAccount): MemberAccountPublic {
+export function toPublicAccount(account: MemberAccount): MemberAccountPublic {
   return {
     id: account.id,
     username: account.username,
     createdAt: account.createdAt,
+    role: account.role,
+    homeBranch: account.homeBranch,
+    catalogBranchFilter: account.catalogBranchFilter,
   };
 }
 
@@ -70,6 +75,11 @@ function isStoredAccount(value: unknown): value is MemberAccount {
     typeof record.passwordHash === 'string' &&
     record.passwordHash.includes(':') &&
     typeof record.createdAt === 'string' &&
+    (record.role === undefined || record.role === 'patron' || record.role === 'staff') &&
+    (record.homeBranch === undefined || typeof record.homeBranch === 'string') &&
+    (record.catalogBranchFilter === undefined ||
+      record.catalogBranchFilter === 'home' ||
+      record.catalogBranchFilter === 'all') &&
     !('password' in record)
   );
 }
@@ -119,7 +129,11 @@ function loadAccounts(): void {
   }
 
   for (const account of accounts) {
-    accountsByUsername.set(usernameKey(account.username), account);
+    accountsByUsername.set(usernameKey(account.username), {
+      ...account,
+      role: account.role ?? 'patron',
+      catalogBranchFilter: account.catalogBranchFilter ?? 'all',
+    });
   }
   syncAccountMembers();
   process.stdout.write(`accounts store initialized: ${accountsByUsername.size} accounts loaded\n`);
@@ -182,6 +196,8 @@ export function registerMemberAccount(input: SignupCredentials): MemberAccountPu
     username,
     passwordHash: hashPassword(password),
     createdAt: new Date().toISOString(),
+    role: 'patron',
+    catalogBranchFilter: 'all',
   };
   accountsByUsername.set(key, account);
   accountMembers.set(account.id, memberFromAccount(account));
@@ -196,6 +212,45 @@ export function registerMemberAccount(input: SignupCredentials): MemberAccountPu
 
   process.stdout.write(`account registered: ${username}\n`);
   return toPublicAccount(account);
+}
+
+function findAccountById(accountId: string): MemberAccount | undefined {
+  return [...accountsByUsername.values()].find((account) => account.id === accountId);
+}
+
+export function getHomeBranch(memberId: MemberId): string | undefined {
+  return findAccountById(memberId)?.homeBranch;
+}
+
+export function isStaffMember(accountId: string): boolean {
+  return findAccountById(accountId)?.role === 'staff';
+}
+
+export function updateMemberPreferences(accountId: string, preferences: MemberPreferences): MemberAccountPublic {
+  ensureAccountsInitialized();
+  const account = findAccountById(accountId);
+  if (!account) {
+    throw new Error(`member_not_found:${accountId}`);
+  }
+  if (preferences.homeBranch !== undefined && !listBranches().includes(preferences.homeBranch)) {
+    throw new Error(`unknown_branch:${preferences.homeBranch}`);
+  }
+
+  const key = usernameKey(account.username);
+  const updated: MemberAccount = {
+    ...account,
+    homeBranch: preferences.homeBranch ?? account.homeBranch,
+    catalogBranchFilter: preferences.catalogBranchFilter ?? account.catalogBranchFilter,
+  };
+  accountsByUsername.set(key, updated);
+  try {
+    persistAccounts();
+  } catch {
+    accountsByUsername.set(key, account);
+    process.stderr.write('account persistence failed\n');
+    throw new Error('persistence_failed');
+  }
+  return toPublicAccount(updated);
 }
 
 export function reloadAccountsFromDisk(): void {

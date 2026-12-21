@@ -1,7 +1,6 @@
 import { getBook } from './catalog.js';
-import { physicalAvailableCopies } from './loans.js';
+import { availableCopies } from './loans.js';
 import { getMember } from './members.js';
-import { countHeldReservations } from './reservations.js';
 import type { BookId, Hold, HoldId, MemberId, Notification, NotificationId } from './types.js';
 
 const HOLD_DAYS = 7;
@@ -30,22 +29,16 @@ export function countActiveNotifiedHolds(bookId: BookId): number {
   return getNotifiedHoldsForBook(bookId).length;
 }
 
-function shelfAvailableCopies(bookId: BookId): number {
-  return Math.max(
-    0,
-    physicalAvailableCopies(bookId) - countActiveNotifiedHolds(bookId) - countHeldReservations(bookId),
-  );
-}
-
 function waitingHoldsForBook(bookId: BookId): Hold[] {
   return [...holds.values()]
     .filter((hold) => hold.bookId === bookId && hold.status === 'waiting')
     .sort((a, b) => a.sequenceRank - b.sequenceRank);
 }
 
-function notifyHold(hold: Hold, notifiedDate: string): Notification {
+function notifyHold(hold: Hold, notifiedDate: string, branch: string | null): Notification {
   const expiryDate = todayIsoDate(HOLD_DAYS, new Date(`${notifiedDate}T00:00:00.000Z`));
   hold.status = 'notified';
+  hold.branch = branch;
   hold.notifiedAt = notifiedDate;
   hold.expiresAt = expiryDate;
 
@@ -76,7 +69,7 @@ export function placeHold(input: { bookId: BookId; memberId: MemberId }): Hold {
 
   processHoldExpiration(input.bookId);
 
-  if (shelfAvailableCopies(input.bookId) > 0) {
+  if (availableCopies(input.bookId) > 0) {
     throw new Error(`copies_available:${input.bookId}`);
   }
 
@@ -104,18 +97,23 @@ export function placeHold(input: { bookId: BookId; memberId: MemberId }): Hold {
     notifiedAt: null,
     expiresAt: null,
     sequenceRank: holdSequence,
+    branch: null,
   };
   holds.set(hold.id, hold);
   return hold;
 }
 
-export function processReturnForHolds(bookId: BookId): Hold | undefined {
-  processHoldExpiration(bookId);
+export function processReturnForHolds(
+  bookId: BookId,
+  branch: string,
+  currentDate = todayIsoDate(),
+): Hold | undefined {
+  processHoldExpiration(bookId, currentDate);
   const nextHold = waitingHoldsForBook(bookId)[0];
   if (!nextHold) {
     return undefined;
   }
-  notifyHold(nextHold, todayIsoDate());
+  notifyHold(nextHold, currentDate, branch);
   return nextHold;
 }
 
@@ -132,7 +130,7 @@ export function processHoldExpiration(bookId?: BookId, currentDate = todayIsoDat
     expiredHolds.push(hold);
     const nextHold = waitingHoldsForBook(hold.bookId)[0];
     if (nextHold) {
-      notifyHold(nextHold, currentDate);
+      notifyHold(nextHold, currentDate, hold.branch);
     }
   }
 

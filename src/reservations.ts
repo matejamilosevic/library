@@ -26,10 +26,10 @@ export function listActiveReservations(bookId: BookId): Reservation[] {
     .sort(byQueueOrder);
 }
 
-export function countHeldReservations(bookId: BookId): number {
+export function getHeldReservationsForBook(bookId: BookId): Reservation[] {
   return [...reservations.values()].filter(
     (reservation) => reservation.bookId === bookId && reservation.status === 'held',
-  ).length;
+  );
 }
 
 export function getReservation(reservationId: ReservationId): Reservation | undefined {
@@ -47,10 +47,11 @@ function nextPending(bookId: BookId): Reservation | undefined {
   return listActiveReservations(bookId).find((reservation) => reservation.status === 'pending');
 }
 
-export function promoteNextPending(bookId: BookId): Reservation | undefined {
+export function promoteNextPending(bookId: BookId, branch: string | null): Reservation | undefined {
   const next = nextPending(bookId);
   if (!next) return undefined;
   next.status = 'held';
+  next.branch = branch;
   return next;
 }
 
@@ -91,6 +92,7 @@ export function reserveBook(input: { bookId: BookId; memberId: MemberId }): Rese
     memberId: input.memberId,
     createdAt: new Date().toISOString(),
     status: 'pending',
+    branch: null,
   };
   reservations.set(reservation.id, reservation);
   return reservation;
@@ -111,7 +113,7 @@ export function cancelReservation(reservationId: ReservationId): Reservation {
   const wasHeld = reservation.status === 'held';
   reservation.status = 'cancelled';
   if (wasHeld) {
-    promoteNextPending(reservation.bookId);
+    promoteNextPending(reservation.bookId, reservation.branch);
   }
   return reservation;
 }
