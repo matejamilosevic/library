@@ -1,21 +1,36 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Window } from 'happy-dom';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { todayIsoDate } from '../src/holds.js';
 import { handleRequest } from '../src/http.js';
-import { checkout, physicalAvailableCopies, resetLoansForTests } from '../src/loans.js';
+import { availableCopies, checkout, physicalAvailableCopies, resetLoansForTests } from '../src/loans.js';
 import {
+  getAccountsFilePath,
+  reloadAccountsFromDisk,
   resetAccountsForTests,
   resetRateLimitsForTests,
   resetSessionsForTests,
   revokeSession,
 } from '../src/members.js';
+import { startServer } from '../src/server.js';
+import { processTransferExpirations } from '../src/transfers.js';
 import { authHeaders } from './session.js';
-import type { Hold, Loan, Reservation } from '../src/types.js';
+import type { Hold, Loan, MemberAccount, MemberAccountPublic, Reservation, Transfer } from '../src/types.js';
 
-type BookView = { id: string; copies: number; availableCopies: number };
+type BranchView = { branch: string; totalCopies: number; freeCopies: number; summary: string };
+type BookView = {
+  id: string;
+  title: string;
+  copies: number;
+  availableCopies: number;
+  holdEligible: boolean;
+  coverThumbnail: string | null;
+  shelfLocation: string;
+  branches: BranchView[];
+};
 
 function listedBook(body: unknown, bookId: string): BookView | undefined {
   const books = (body as { books: BookView[] }).books;
@@ -155,7 +170,9 @@ describe('library desk', () => {
   it('shows the author beside each catalog title before sign-in', () => {
     const html = deskPage();
 
-    expect(html).toContain('<tr><th>Title</th><th>Author</th><th>Available</th><th></th></tr>');
+    expect(html).toContain(
+      '<tr><th>Cover</th><th>Title</th><th>Author</th><th>Available</th><th>Shelf</th><th>Branches</th><th></th></tr>',
+    );
     expect(html).toContain('<td>The Odyssey</td><td class="author">Homer</td><td class="available" data-available="2">');
     expect(html).toContain('<td>Pride and Prejudice</td><td class="author">Jane Austen</td>');
     expect(html).toContain('<td>A Short History of Nearly Everything</td><td class="author">Bill Bryson</td>');
@@ -433,6 +450,7 @@ describe('library desk', () => {
 type FetchCall = {
   method: string;
   pathname: string;
+  search: string;
   headers: Record<string, string>;
   body?: unknown;
   status: number;
@@ -471,15 +489,15 @@ function openDesk(signIn?: (body: unknown) => { status: number; body: unknown })
   const window = new Window({ url: 'http://localhost/' });
   windows.push(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const pathname = new URL(requestUrl(input), 'http://localhost').pathname;
+    const { pathname, search } = new URL(requestUrl(input), 'http://localhost');
     const method = (init?.method ?? 'GET').toUpperCase();
     const headers = headerRecord(init?.headers);
     let body: unknown;
     if (typeof init?.body === 'string' && init.body.length > 0) body = JSON.parse(init.body) as unknown;
     const outcome = method === 'POST' && pathname === '/signin' && signIn
       ? signIn(body)
-      : handleRequest(method, pathname, body, headers);
-    calls.push({ method, pathname, headers, body, status: outcome.status });
+      : handleRequest(method, `${pathname}${search}`, body, headers);
+    calls.push({ method, pathname, search, headers, body, status: outcome.status });
     const payload = typeof outcome.body === 'string' ? outcome.body : JSON.stringify(outcome.body);
     return new window.Response(payload, {
       status: outcome.status,
@@ -865,5 +883,559 @@ describe('desk authentication', () => {
     await settle(window);
     expect(control(window, '#loans').innerHTML).toBe('');
     expect(control(window, '#patron-activity').hidden).toBe(true);
+  });
+});
+
+const PASSWORD = 'secretpass123';
+
+// Signs up through the API, then gives the stored account the member id, role, or branch a scenario needs.
+function register(memberId: string, stored: Partial<MemberAccount> = {}): void {
+  expect(handleRequest('POST', '/signup', { username: memberId, password: PASSWORD }).status).toBe(201);
+  const file = JSON.parse(readFileSync(getAccountsFilePath(), 'utf8')) as { accounts: MemberAccount[] };
+  const account = file.accounts.find((item) => item.username === memberId);
+  Object.assign(account ?? {}, { id: memberId, ...stored });
+  writeFileSync(getAccountsFilePath(), JSON.stringify(file));
+  reloadAccountsFromDisk();
+}
+
+function booksAt(target: string): BookView[] {
+  const result = handleRequest('GET', target);
+  expect(result.status).toBe(200);
+  return (result.body as { books: BookView[] }).books;
+}
+
+function countsFor(bookId: string): Record<string, string> {
+  const book = detailBook(handleRequest('GET', `/books/${bookId}`).body);
+  return Object.fromEntries(book.branches.map((entry) => [entry.branch, entry.summary]));
+}
+
+function setPreferences(memberId: string, preferences: Record<string, unknown>) {
+  return handleRequest('PATCH', `/members/${memberId}/preferences`, preferences, authHeaders(memberId));
+}
+
+function post(memberId: string, target: string, body?: unknown) {
+  return handleRequest('POST', target, body, authHeaders(memberId));
+}
+
+function transferFrom(body: unknown): Transfer {
+  return (body as { transfer: Transfer }).transfer;
+}
+
+function requestedTransfer(memberId = 'm-1', bookId = 'b-2'): Transfer {
+  const requested = post(memberId, '/transfers', { bookId, memberId });
+  expect(requested.status).toBe(201);
+  return transferFrom(requested.body);
+}
+
+function readyTransfer(memberId = 'm-1', bookId = 'b-2'): Transfer {
+  const transfer = requestedTransfer(memberId, bookId);
+  expect(post('m-staff', `/transfers/${transfer.id}/dispatch`).status).toBe(200);
+  expect(post('m-staff', `/transfers/${transfer.id}/receive`).status).toBe(200);
+  return transfer;
+}
+
+describe('branches and transfers', () => {
+  beforeEach(() => {
+    accountsDirectory = mkdtempSync(join(tmpdir(), 'library-branches-'));
+    resetAccountsForTests(join(accountsDirectory, 'accounts.json'));
+    resetSessionsForTests();
+    resetRateLimitsForTests();
+    resetLoansForTests();
+    register('m-1', { homeBranch: 'Central' });
+    register('m-2', { homeBranch: 'Central' });
+    register('m-staff', { role: 'staff' });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    for (const window of windows.splice(0)) window.happyDOM.abort();
+    rmSync(accountsDirectory, { recursive: true, force: true });
+  });
+
+  describe('catalog search', () => {
+    it('matches title, author, and dashed or undashed ISBN without a session', () => {
+      const idsFor = (query: string) => booksAt(`/books?q=${encodeURIComponent(query)}`).map((book) => book.id);
+      expect(idsFor('Odyssey')).toEqual(['b-1']);
+      expect(idsFor('Austen')).toEqual(['b-2']);
+      expect(idsFor('978-0-14-044913-6')).toEqual(['b-1']);
+      expect(idsFor('9780140449136')).toEqual(['b-1']);
+    });
+
+    it('reaches the catalog through the HTTP server with its query string', async () => {
+      const server = startServer(0);
+      try {
+        if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+        const { port } = server.address() as AddressInfo;
+        const response = await fetch(`http://127.0.0.1:${port}/books?q=Austen&branch=North`);
+        const { books } = (await response.json()) as { books: BookView[] };
+        expect(books.map((book) => book.id)).toEqual(['b-2']);
+        expect(books[0]?.branches.map((entry) => entry.branch)).toEqual(['North']);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it('returns every title for a blank search and says so when nothing matched', () => {
+      expect(booksAt('/books')).toHaveLength(4);
+      expect(booksAt('/books?q=')).toHaveLength(4);
+      expect(booksAt('/books?q=NonexistentTitleQuery99')).toEqual([]);
+
+      const unmatched = handleRequest('GET', '/?q=NonexistentTitleQuery99').body as string;
+      expect(unmatched).toMatch(/<tbody id="catalog">\s*<\/tbody>/);
+      expect(unmatched).toContain('<p id="catalog-empty" class="empty" role="status">Nothing matched.</p>');
+      expect(deskPage()).toContain('<p id="catalog-empty" class="empty" role="status" hidden>Nothing matched.</p>');
+      expect(handleRequest('GET', `/?q=${encodeURIComponent('"><script>x</script>')}`).body).toContain(
+        'value="&quot;&gt;&lt;script&gt;x&lt;/script&gt;"',
+      );
+    });
+
+    it('searches from the desk before sign-in', async () => {
+      const { window } = openDesk();
+      const rows = () => [...window.document.querySelectorAll('#catalog tr')].map((row) => row.getAttribute('data-book-id'));
+      const search = async (query: string) => {
+        field(window, '#search').value = query;
+        await submitForm(window, '#search-form');
+      };
+
+      await search('Austen');
+      expect(rows()).toEqual(['b-2']);
+      expect(control(window, '#catalog').querySelector('button')).toBeNull();
+      expect(control(window, '#catalog-empty').hidden).toBe(true);
+
+      await search('NonexistentTitleQuery99');
+      expect(rows()).toEqual([]);
+      expect(control(window, '#catalog-empty').hidden).toBe(false);
+      expect(control(window, '#catalog-empty').textContent).toBe('Nothing matched.');
+
+      field(window, '#search').value = '';
+      field(window, '#search').dispatchEvent(new window.Event('input') as unknown as Event);
+      await settle(window);
+      expect(rows()).toEqual(['b-1', 'b-2', 'b-3', 'b-4']);
+      expect(control(window, '#catalog-empty').hidden).toBe(true);
+    });
+
+    it('keeps the newest search when an older one answers late', async () => {
+      const { window } = openDesk();
+      const send = window.fetch.bind(window);
+      let answerFirst = () => {};
+      window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await send(input, init);
+        if (requestUrl(input).includes('Odyssey')) {
+          await new Promise<void>((resolve) => {
+            answerFirst = resolve;
+          });
+        }
+        return response;
+      };
+
+      field(window, '#search').value = 'Odyssey';
+      (control(window, '#search-form') as HTMLFormElement).requestSubmit();
+      field(window, '#search').value = 'Austen';
+      await submitForm(window, '#search-form');
+      answerFirst();
+      await settle(window);
+
+      expect(control(window, '#catalog').textContent).toContain('Pride and Prejudice');
+      expect(control(window, '#catalog').textContent).not.toContain('The Odyssey');
+    });
+  });
+
+  describe('catalog rows', () => {
+    it('show a cover or placeholder, a shelf, and counts for each branch', async () => {
+      const [odyssey, pride] = booksAt('/books');
+      expect(odyssey).toMatchObject({ shelfLocation: 'Shelf A-12', coverThumbnail: expect.stringMatching(/^https:/) });
+      expect(pride).toMatchObject({ shelfLocation: 'Shelf B-04', coverThumbnail: null });
+      expect(countsFor('b-1')).toEqual({
+        Central: '2 books, 2 free',
+        North: '0 books, 0 free',
+        West: '0 books, 0 free',
+      });
+
+      const { window } = openDesk();
+      const expectRows = () => {
+        const covered = control(window, '#catalog tr[data-book-id="b-1"]');
+        const plain = control(window, '#catalog tr[data-book-id="b-2"]');
+        expect(covered.querySelector('img.cover')?.getAttribute('src')).toBe(odyssey?.coverThumbnail);
+        expect(covered.querySelector('.cover-placeholder')).toBeNull();
+        expect(covered.querySelector('.shelf')?.textContent).toBe('Shelf A-12');
+        expect(covered.querySelector('[data-branch="Central"]')?.textContent).toBe('Central2 books, 2 free');
+        expect(plain.querySelector('img')).toBeNull();
+        expect(plain.querySelector('.cover-placeholder')).toBeTruthy();
+        expect(plain.querySelector('[data-branch="North"] .counts')?.textContent).toBe('1 books, 1 free');
+      };
+      expectRows();
+      await submitForm(window, '#search-form');
+      expectRows();
+    });
+  });
+
+  describe('home branch', () => {
+    it('is saved to the account and survives sign-out, a reload, and signing back in', () => {
+      const signIn = () => {
+        const { token, account } = handleRequest('POST', '/signin', { username: 'm-1', password: PASSWORD }).body as {
+          token: string;
+          account: MemberAccountPublic;
+        };
+        return { account, headers: { authorization: `Bearer ${token}` } };
+      };
+      const first = signIn();
+      const saved = handleRequest('PATCH', '/members/m-1/preferences', { homeBranch: 'North' }, first.headers);
+      expect(saved.status).toBe(200);
+      expect(saved.body).toMatchObject({ account: { id: 'm-1', homeBranch: 'North', catalogBranchFilter: 'all' } });
+      expect(JSON.stringify(saved.body)).not.toContain('passwordHash');
+
+      expect(handleRequest('POST', '/signout', undefined, first.headers).status).toBe(200);
+      reloadAccountsFromDisk();
+      expect(signIn().account).toMatchObject({ id: 'm-1', homeBranch: 'North' });
+    });
+
+    it('limits the catalog to one branch or shows every branch', () => {
+      expect(setPreferences('m-1', { homeBranch: 'North', catalogBranchFilter: 'home' }).body).toMatchObject({
+        account: { homeBranch: 'North', catalogBranchFilter: 'home' },
+      });
+      const north = booksAt('/books?branch=North');
+      expect(north).toHaveLength(4);
+      for (const book of north) expect(book.branches.map((entry) => entry.branch)).toEqual(['North']);
+      expect(north[0]).toMatchObject({ id: 'b-1', availableCopies: 0, holdEligible: false });
+      expect(north[1]).toMatchObject({ id: 'b-2', availableCopies: 1 });
+
+      expect(setPreferences('m-1', { catalogBranchFilter: 'all' }).body).toMatchObject({
+        account: { homeBranch: 'North', catalogBranchFilter: 'all' },
+      });
+      for (const book of booksAt('/books')) {
+        expect(book.branches.map((entry) => entry.branch)).toEqual(['Central', 'North', 'West']);
+      }
+    });
+
+    it('refuses unusable preferences and never grants a role', () => {
+      expect(handleRequest('PATCH', '/members/m-1/preferences', { homeBranch: 'North' }).status).toBe(401);
+      expect(
+        handleRequest('PATCH', '/members/m-2/preferences', { homeBranch: 'North' }, authHeaders('m-1')),
+      ).toEqual({ status: 403, body: { error: 'forbidden' } });
+      expect(setPreferences('m-3', { homeBranch: 'North' })).toEqual({
+        status: 404,
+        body: { error: 'member_not_found' },
+      });
+      expect(setPreferences('m-1', { homeBranch: 'Atlantis' })).toEqual({
+        status: 400,
+        body: { error: 'unknown_branch' },
+      });
+      expect(setPreferences('m-1', { catalogBranchFilter: 'nearby' })).toEqual({
+        status: 400,
+        body: { error: 'invalid_catalog_branch_filter' },
+      });
+      expect(handleRequest('GET', '/books?branch=Atlantis').status).toBe(400);
+
+      expect(setPreferences('m-1', { role: 'staff' }).body).toMatchObject({
+        account: { role: 'patron', homeBranch: 'Central' },
+      });
+      expect(
+        handleRequest('POST', '/signup', { username: 'climber', password: PASSWORD, role: 'staff' }).body,
+      ).toMatchObject({ account: { role: 'patron' } });
+    });
+
+    it('is chosen on the desk, narrows the catalog, and is restored at the next sign-in', async () => {
+      const { window, calls } = openDesk();
+      const signIn = async () => {
+        field(window, '#signin-username').value = 'm-1';
+        field(window, '#signin-password').value = PASSWORD;
+        await submitForm(window, '#signin-form');
+      };
+      const choose = async (selector: string, value: string) => {
+        field(window, selector).value = value;
+        control(window, selector).dispatchEvent(new window.Event('change') as unknown as Event);
+        await settle(window);
+      };
+      const shownBranches = () =>
+        [...control(window, '#catalog tr[data-book-id="b-1"]').querySelectorAll('.branch')].map((item) => item.textContent);
+
+      await signIn();
+      expect(field(window, '#home-branch').value).toBe('Central');
+      await choose('#home-branch', 'North');
+      await choose('#branch-filter', 'home');
+      expect(calls.filter((call) => call.method === 'PATCH')).toMatchObject([
+        { pathname: '/members/m-1/preferences', body: { homeBranch: 'North' }, status: 200 },
+        { pathname: '/members/m-1/preferences', body: { catalogBranchFilter: 'home' }, status: 200 },
+      ]);
+      expect(calls.some((call) => call.pathname === '/books' && call.search === '?branch=North')).toBe(true);
+      expect(shownBranches()).toEqual(['North']);
+
+      control(window, '#signout-btn').click();
+      await settle(window);
+      expect(shownBranches()).toEqual(['Central', 'North', 'West']);
+
+      await signIn();
+      expect(field(window, '#home-branch').value).toBe('North');
+      expect(field(window, '#branch-filter').value).toBe('home');
+      expect(shownBranches()).toEqual(['North']);
+    });
+  });
+
+  describe('transfer requests', () => {
+    it('are created when the home branch is out and another branch has a free copy', () => {
+      expect(countsFor('b-2')).toMatchObject({ Central: '0 books, 0 free', North: '1 books, 1 free' });
+      const requested = post('m-1', '/transfers', { bookId: 'b-2', memberId: 'm-1' });
+      expect(requested.status).toBe(201);
+      expect(transferFrom(requested.body)).toMatchObject({
+        bookId: 'b-2',
+        memberId: 'm-1',
+        status: 'Requested',
+        sourceBranch: 'North',
+        destinationBranch: 'Central',
+        expiresAt: null,
+      });
+      expect(countsFor('b-2')).toMatchObject({ North: '1 books, 0 free' });
+      expect(handleRequest('GET', '/members/m-1/transfers', undefined, authHeaders('m-1')).body).toMatchObject({
+        transfers: [{ bookId: 'b-2', status: 'Requested' }],
+      });
+    });
+
+    it('are rejected when the home branch has copies or no branch can send one', () => {
+      expect(post('m-1', '/transfers', { bookId: 'b-1' })).toEqual({
+        status: 409,
+        body: { error: 'home_branch_has_copies' },
+      });
+      checkout({ bookId: 'b-4', memberId: 'm-2' });
+      expect(post('m-1', '/transfers', { bookId: 'b-4' })).toEqual({
+        status: 409,
+        body: { error: 'no_transferable_copies' },
+      });
+    });
+
+    it('are rejected for a missing session, another member, a bad book, no home branch, or a repeat', () => {
+      expect(handleRequest('POST', '/transfers', { bookId: 'b-2' }).status).toBe(401);
+      expect(post('m-1', '/transfers', { bookId: 'b-2', memberId: 'm-2' }).status).toBe(403);
+      expect(post('m-1', '/transfers', {}).body).toEqual({ error: 'missing_book_or_member' });
+      expect(post('m-1', '/transfers', { bookId: 'b-99' })).toEqual({ status: 404, body: { error: 'unknown_book' } });
+      expect(post('m-3', '/transfers', { bookId: 'b-2' })).toEqual({
+        status: 409,
+        body: { error: 'home_branch_not_set' },
+      });
+      requestedTransfer('m-1', 'b-3');
+      expect(post('m-1', '/transfers', { bookId: 'b-3' })).toEqual({
+        status: 409,
+        body: { error: 'duplicate_transfer' },
+      });
+      expect(handleRequest('GET', '/members/m-1/transfers', undefined, authHeaders('m-2')).status).toBe(403);
+    });
+
+    it('take the copy from the branch with the most free copies', () => {
+      expect(countsFor('b-3')).toMatchObject({ North: '1 books, 1 free', West: '2 books, 2 free' });
+      expect(requestedTransfer('m-1', 'b-3').sourceBranch).toBe('West');
+    });
+  });
+
+  describe('transfer lifecycle', () => {
+    it('moves from Requested to In transit to Ready at the home branch', () => {
+      const { id } = requestedTransfer();
+      expect(post('m-staff', `/transfers/${id}/receive`)).toEqual({
+        status: 409,
+        body: { error: 'invalid_transfer_state' },
+      });
+
+      const dispatched = post('m-staff', `/transfers/${id}/dispatch`);
+      expect(dispatched.status).toBe(200);
+      expect(transferFrom(dispatched.body)).toMatchObject({ status: 'In transit', dispatchedAt: expect.any(String) });
+
+      const received = post('m-staff', `/transfers/${id}/receive`);
+      expect(received.status).toBe(200);
+      expect(transferFrom(received.body)).toMatchObject({
+        status: 'Ready at Central',
+        readyAt: expect.any(String),
+        expiresAt: todayIsoDate(7),
+      });
+
+      expect(post('m-staff', `/transfers/${id}/dispatch`).status).toBe(409);
+      expect(post('m-staff', '/transfers/trans-99/dispatch')).toEqual({
+        status: 404,
+        body: { error: 'transfer_not_found' },
+      });
+      expect(handleRequest('POST', `/transfers/${id}/receive`).status).toBe(401);
+    });
+
+    it('returns an uncollected copy to its source branch after the 7-day window', () => {
+      const transfer = readyTransfer();
+      expect(processTransferExpirations(todayIsoDate(7))).toEqual([]);
+      expect(transfer.status).toBe('Ready at Central');
+      expect(countsFor('b-2')).toMatchObject({ North: '1 books, 0 free' });
+
+      expect(processTransferExpirations(todayIsoDate(8))).toEqual([transfer]);
+      expect(transfer.status).toBe('returned/expired');
+      expect(countsFor('b-2')).toMatchObject({ North: '1 books, 1 free' });
+    });
+
+    it('expires a lapsed pickup when the catalog, the transfers, or a checkout reads it', () => {
+      for (const read of [
+        () => expect(countsFor('b-2')).toMatchObject({ North: '1 books, 1 free' }),
+        () => handleRequest('GET', '/members/m-1/transfers', undefined, authHeaders('m-1')),
+        () => expect(post('m-2', '/loans', { bookId: 'b-2' }).status).toBe(201),
+      ]) {
+        resetLoansForTests();
+        const transfer = readyTransfer();
+        vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(`${todayIsoDate(8)}T12:00:00.000Z`) });
+        read();
+        expect(transfer.status).toBe('returned/expired');
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('transferred copies', () => {
+    it('cannot be checked out by anyone but the member they are for', () => {
+      const { id } = requestedTransfer();
+      const refused = { status: 409, body: { error: 'copy_held_for_other_member' } };
+      const early = { status: 409, body: { error: 'transfer_not_ready' } };
+      expect(post('m-2', '/loans', { bookId: 'b-2' })).toEqual(refused);
+      post('m-staff', `/transfers/${id}/dispatch`);
+      expect(post('m-2', '/loans', { bookId: 'b-2' })).toEqual(refused);
+      expect(post('m-1', '/loans', { bookId: 'b-2' })).toEqual(early);
+      post('m-staff', `/transfers/${id}/receive`);
+      expect(post('m-2', '/loans', { bookId: 'b-2' })).toEqual(refused);
+
+      const pickup = post('m-1', '/loans', { bookId: 'b-2', memberId: 'm-1' });
+      expect(pickup.status).toBe(201);
+      expect(handleRequest('GET', '/members/m-1/transfers', undefined, authHeaders('m-1')).body).toMatchObject({
+        transfers: [{ id, status: 'fulfilled', fulfilledAt: expect.any(String) }],
+      });
+
+      post('m-1', `/loans/${loanFrom(pickup.body).id}/return`);
+      expect(countsFor('b-2')).toEqual({
+        Central: '0 books, 0 free',
+        North: '1 books, 1 free',
+        West: '0 books, 0 free',
+      });
+    });
+
+    it('are never copies already set aside for a waiting hold', () => {
+      const loan = checkout({ bookId: 'b-2', memberId: 'm-2' });
+      expect(post('m-3', '/holds', { bookId: 'b-2' }).status).toBe(201);
+      post('m-2', `/loans/${loan.id}/return`);
+      expect(countsFor('b-2')).toMatchObject({ North: '1 books, 0 free' });
+
+      expect(post('m-1', '/transfers', { bookId: 'b-2' }).body).toEqual({ error: 'no_transferable_copies' });
+      const pickup = post('m-3', '/loans', { bookId: 'b-2' });
+      expect(pickup.status).toBe(201);
+      expect(loanFrom(pickup.body).branch).toBe('North');
+    });
+
+    it('go to the next waiting member when a transfer is cancelled or lapses', () => {
+      const holdFor = () => handleRequest('GET', '/members/m-3/holds', undefined, authHeaders('m-3')).body;
+
+      const cancelled = requestedTransfer();
+      expect(post('m-3', '/holds', { bookId: 'b-2' }).status).toBe(201);
+      post('m-staff', `/transfers/${cancelled.id}/cancel`);
+      expect(holdFor()).toMatchObject({ holds: [{ status: 'notified', branch: 'North' }] });
+      expect(availableCopies('b-2')).toBe(0);
+
+      resetLoansForTests();
+      readyTransfer();
+      expect(post('m-3', '/holds', { bookId: 'b-2' }).status).toBe(201);
+      processTransferExpirations(todayIsoDate(8));
+      expect(holdFor()).toMatchObject({ holds: [{ status: 'notified', branch: 'North', expiresAt: todayIsoDate(15) }] });
+    });
+
+    it('leave other copies free, and loans come from the home branch when it has one', () => {
+      requestedTransfer('m-1', 'b-3');
+      setPreferences('m-2', { homeBranch: 'North' });
+      const loan = post('m-2', '/loans', { bookId: 'b-3' });
+      expect(loan.status).toBe(201);
+      expect(loanFrom(loan.body).branch).toBe('North');
+      expect(countsFor('b-3')).toMatchObject({ North: '1 books, 0 free', West: '2 books, 1 free' });
+    });
+  });
+
+  describe('transfer cancellation', () => {
+    it('lets staff cancel a requested transfer and frees the source copy', () => {
+      const { id } = requestedTransfer();
+      expect(countsFor('b-2')).toMatchObject({ North: '1 books, 0 free' });
+      const cancelled = post('m-staff', `/transfers/${id}/cancel`, {});
+      expect(cancelled.status).toBe(200);
+      expect(transferFrom(cancelled.body)).toMatchObject({ status: 'cancelled', cancelledAt: expect.any(String) });
+      expect(countsFor('b-2')).toMatchObject({ North: '1 books, 1 free' });
+    });
+
+    it('is refused once the copy has left the source branch', () => {
+      const { id } = requestedTransfer();
+      const refused = { status: 409, body: { error: 'transfer_already_in_transit' } };
+      post('m-staff', `/transfers/${id}/dispatch`);
+      expect(post('m-staff', `/transfers/${id}/cancel`)).toEqual(refused);
+      post('m-staff', `/transfers/${id}/receive`);
+      expect(post('m-staff', `/transfers/${id}/cancel`)).toEqual(refused);
+    });
+
+    it('is refused without a session or a staff role', () => {
+      const transfer = requestedTransfer();
+      expect(handleRequest('POST', `/transfers/${transfer.id}/cancel`)).toEqual({
+        status: 401,
+        body: { error: 'unauthorized' },
+      });
+      expect(post('m-1', `/transfers/${transfer.id}/cancel`)).toEqual({ status: 403, body: { error: 'forbidden' } });
+      expect(transfer.status).toBe('Requested');
+    });
+  });
+
+  it('walks a patron from search to transfer to a 60-day loan', () => {
+    expect(setPreferences('m-1', { homeBranch: 'Central' }).status).toBe(200);
+    const [found] = booksAt(`/books?q=${encodeURIComponent('Pride and Prejudice')}`);
+    expect(found?.branches).toMatchObject([
+      { branch: 'Central', freeCopies: 0 },
+      { branch: 'North', freeCopies: 1 },
+      { branch: 'West', freeCopies: 0 },
+    ]);
+
+    const transfer = requestedTransfer();
+    expect(transfer.status).toBe('Requested');
+    post('m-staff', `/transfers/${transfer.id}/dispatch`);
+    post('m-staff', `/transfers/${transfer.id}/receive`);
+    expect(transfer.status).toBe('Ready at Central');
+    expect(post('m-2', '/loans', { bookId: 'b-2' }).status).toBe(409);
+
+    const loan = post('m-1', '/loans', { bookId: 'b-2' });
+    expect(loan.status).toBe(201);
+    expect(loanFrom(loan.body)).toMatchObject({ memberId: 'm-1', dueAt: todayIsoDate(60) });
+    expect(transfer.status).toBe('fulfilled');
+  });
+
+  it('requests a transfer on the desk, follows its state, and picks it up', async () => {
+    const { window } = openDesk();
+    const row = (bookId: string) => control(window, `#catalog tr[data-book-id="${bookId}"]`);
+    const transferList = () => control(window, '#transfers').textContent;
+    const signIn = async () => {
+      field(window, '#signin-username').value = 'm-1';
+      field(window, '#signin-password').value = PASSWORD;
+      await submitForm(window, '#signin-form');
+    };
+    const signInAgain = async () => {
+      control(window, '#signout-btn').click();
+      await settle(window);
+      expect(transferList()).toBe('');
+      await signIn();
+    };
+
+    await signIn();
+    expect(row('b-1').querySelector('[data-action="transfer"]')).toBeNull();
+    expect(control(window, '#transfers-empty').hidden).toBe(false);
+
+    control(window, '#catalog button[data-action="transfer"][data-book-id="b-2"]').click();
+    await settle(window);
+    expect(transferList()).toContain('Pride and Prejudice');
+    expect(control(window, '#transfers .status').textContent).toBe('Requested');
+    expect(row('b-2').querySelector('.actions')?.textContent).toBe('Requested');
+    expect(row('b-2').querySelector('.actions button')).toBeNull();
+
+    post('m-staff', '/transfers/trans-1/dispatch');
+    await signInAgain();
+    expect(control(window, '#transfers .status').textContent).toBe('In transit');
+
+    post('m-staff', '/transfers/trans-1/receive');
+    await signInAgain();
+    expect(control(window, '#transfers .status').textContent).toBe('Ready at Central');
+    expect(transferList()).toContain(`Pick up by ${todayIsoDate(7)}`);
+
+    control(window, '#transfers button[data-action="pickup"]').click();
+    await settle(window);
+    expect(control(window, '#loans').textContent).toContain('Pride and Prejudice');
+    expect(control(window, '#transfers').querySelector('li')).toBeNull();
+    expect(control(window, '#error').hidden).toBe(true);
   });
 });

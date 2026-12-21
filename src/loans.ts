@@ -1,20 +1,27 @@
-import { getBook } from './catalog.js';
+import { bestStockedBranch, getBook } from './catalog.js';
 import {
-  countActiveNotifiedHolds,
   fulfillHold,
   getNotifiedHoldsForBook,
   processHoldExpiration,
   processReturnForHolds,
   resetHoldsForTests,
 } from './holds.js';
-import { getMember } from './members.js';
+import { getHomeBranch, getMember } from './members.js';
 import {
-  countHeldReservations,
   fulfillHeldReservation,
   getHeldReservationForMember,
+  getHeldReservationsForBook,
   promoteNextPending,
   resetReservationsForTests,
 } from './reservations.js';
+import {
+  fulfillTransfer,
+  getActiveTransferForBook,
+  getActiveTransfersForBook,
+  isReadyForPickup,
+  processTransferExpirations,
+  resetTransfersForTests,
+} from './transfers.js';
 import type {
   BookId,
   Loan,
@@ -43,12 +50,13 @@ function activeLoansForBook(bookId: BookId): Loan[] {
   return [...loans.values()].filter((loan) => loan.bookId === bookId && loan.returnedAt === null);
 }
 
-function createLoan(bookId: BookId, memberId: MemberId): Loan {
+function createLoan(bookId: BookId, memberId: MemberId, branch: string): Loan {
   sequence += 1;
   const loan: Loan = {
     id: `loan-${sequence}`,
     bookId,
     memberId,
+    branch,
     checkedOutAt: todayIsoDate(),
     dueAt: todayIsoDate(LOAN_DAYS),
     returnedAt: null,
@@ -63,14 +71,40 @@ export function physicalAvailableCopies(bookId: BookId): number {
   return Math.max(0, book.copies - activeLoansForBook(bookId).length);
 }
 
-export function availableCopies(bookId: BookId): number {
-  const book = getBook(bookId);
-  if (!book) return 0;
+/** Copies each branch owns but cannot lend: on loan, set aside for pickup, or tied to an active transfer. */
+export function committedCopies(bookId: BookId): Map<string | null, number> {
   processHoldExpiration(bookId);
-  return Math.max(
-    0,
-    physicalAvailableCopies(bookId) - countActiveNotifiedHolds(bookId) - countHeldReservations(bookId),
-  );
+  processTransferExpirations();
+  const branches = [
+    ...activeLoansForBook(bookId).map((loan) => loan.branch),
+    ...getNotifiedHoldsForBook(bookId).map((hold) => hold.branch),
+    ...getHeldReservationsForBook(bookId).map((reservation) => reservation.branch),
+    ...getActiveTransfersForBook(bookId).map((transfer) => transfer.sourceBranch),
+  ];
+  const counts = new Map<string | null, number>();
+  for (const branch of branches) {
+    counts.set(branch, (counts.get(branch) ?? 0) + 1);
+  }
+  return counts;
+}
+
+export function availableCopies(bookId: BookId): number {
+  const branches = getBook(bookId)?.branches ?? [];
+  return branches.reduce((free, entry) => free + entry.freeCopies, 0);
+}
+
+function lendingBranch(bookId: BookId, memberId: MemberId): string | undefined {
+  const branches = getBook(bookId)?.branches ?? [];
+  const homeBranch = getHomeBranch(memberId);
+  const home = branches.find((entry) => entry.branch === homeBranch && entry.freeCopies > 0);
+  return (home ?? bestStockedBranch(branches))?.branch;
+}
+
+/** Puts a copy back on its branch's shelf, where waiting holds and then reservations get first claim on it. */
+export function releaseCopy(bookId: BookId, branch: string, currentDate?: string): void {
+  if (!processReturnForHolds(bookId, branch, currentDate)) {
+    promoteNextPending(bookId, branch);
+  }
 }
 
 export function checkout(input: { bookId: BookId; memberId: MemberId }): Loan {
@@ -85,28 +119,37 @@ export function checkout(input: { bookId: BookId; memberId: MemberId }): Loan {
 
   processHoldExpiration(input.bookId);
 
-  if (getHeldReservationForMember(input.bookId, input.memberId)) {
-    fulfillHeldReservation(input.bookId, input.memberId);
-    return createLoan(input.bookId, input.memberId);
+  const transfer = getActiveTransferForBook(input.bookId, input.memberId);
+  if (transfer && isReadyForPickup(transfer)) {
+    fulfillTransfer(transfer.id);
+    return createLoan(input.bookId, input.memberId, transfer.sourceBranch);
   }
 
-  const physicalCopies = physicalAvailableCopies(input.bookId);
-  if (physicalCopies < 1) {
+  const heldReservation = getHeldReservationForMember(input.bookId, input.memberId);
+  if (heldReservation?.branch) {
+    fulfillHeldReservation(input.bookId, input.memberId);
+    return createLoan(input.bookId, input.memberId, heldReservation.branch);
+  }
+
+  if (physicalAvailableCopies(input.bookId) < 1) {
     throw new Error(`no_copies_available:${input.bookId}`);
   }
 
   const notifiedHolds = getNotifiedHoldsForBook(input.bookId);
   const memberHold = notifiedHolds.find((hold) => hold.memberId === input.memberId);
-  const unreservedCopies = physicalCopies - notifiedHolds.length - countHeldReservations(input.bookId);
+  const branch = memberHold?.branch ?? lendingBranch(input.bookId, input.memberId);
 
-  if (!memberHold && unreservedCopies < 1) {
+  if (!branch) {
+    if (transfer) {
+      throw new Error(`transfer_not_ready:${transfer.id}`);
+    }
     if (notifiedHolds.length > 0) {
       throw new Error(`queue_priority_conflict:${input.bookId}`);
     }
     throw new Error(`copy_held_for_other_member:${input.bookId}`);
   }
 
-  const loan = createLoan(input.bookId, input.memberId);
+  const loan = createLoan(input.bookId, input.memberId, branch);
   if (memberHold) {
     fulfillHold(memberHold.id);
   }
@@ -127,10 +170,7 @@ export function returnLoan(loanId: LoanId): Loan {
   }
   const returned: Loan = { ...loan, returnedAt: todayIsoDate() };
   loans.set(loanId, returned);
-  const claimedByHold = processReturnForHolds(loan.bookId);
-  if (!claimedByHold) {
-    promoteNextPending(loan.bookId);
-  }
+  releaseCopy(loan.bookId, loan.branch);
   return returned;
 }
 
@@ -195,4 +235,5 @@ export function resetLoansForTests(): void {
   reminderSequence = 0;
   resetHoldsForTests();
   resetReservationsForTests();
+  resetTransfersForTests();
 }

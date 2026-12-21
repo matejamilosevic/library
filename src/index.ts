@@ -1,4 +1,4 @@
-export { listBooks, getBook, findBookByIsbn } from './catalog.js';
+export { listBooks, listBranches, getBook, findBookByIsbn, branchSummary } from './catalog.js';
 export {
   getMember,
   findMemberByEmail,
@@ -7,6 +7,8 @@ export {
   registerMemberAccount,
   getMemberAccount,
   listMemberAccounts,
+  updateMemberPreferences,
+  isStaffMember,
   reloadAccountsFromDisk,
   resetAccountsForTests,
   getAccountsFilePath,
@@ -33,6 +35,16 @@ export {
 } from './loans.js';
 export { reserveBook, cancelReservation } from './reservations.js';
 export {
+  requestTransfer,
+  dispatchTransfer,
+  receiveTransfer,
+  cancelTransfer,
+  processTransferExpirations,
+  getActiveTransferForBook,
+  listTransfersForMember,
+  resetTransfersForTests,
+} from './transfers.js';
+export {
   placeHold,
   processReturnForHolds,
   processHoldExpiration,
@@ -46,9 +58,13 @@ export {
 export { handleRequest } from './http.js';
 export type {
   Book,
+  BranchInventory,
+  CatalogBranchFilter,
   Member,
   MemberAccount,
   MemberAccountPublic,
+  MemberPreferences,
+  MemberRole,
   SignupCredentials,
   SignInCredentials,
   Session,
@@ -64,6 +80,9 @@ export type {
   Reservation,
   ReservationId,
   ReservationStatus,
+  Transfer,
+  TransferId,
+  TransferStatus,
   BookId,
   MemberId,
   LoanId,
